@@ -157,9 +157,80 @@ prints it.
 
 - `setup.ps1` — idempotent provisioning of Fabric + AWS resources.
 - `teardown.ps1` — deletes the Fabric workspace and IAM role.
-- `notebook.ipynb` — three-cell template (identity → federate → upload).
-  The default `IDENTITY_TO_ROLE` is empty; `setup.ps1` rewrites it on
-  upload.
+- `notebook.ipynb` — four cells:
+  1. `cell-identity` — resolves the caller's sub → role ARN.
+  2. `cell-federate` — exchanges the JWT for STS credentials and builds an
+     `s3` boto3 client.
+  3. `cell-upload` — single-file smoke test (writes one file, lists bucket).
+  4. `cell-bulkcopy` — incremental OneLake → S3 bulk copy with watermark
+     (see next section). Edit `SRC_WORKSPACE` / `SRC_PATH` / `DST_PREFIX`
+     for your scenario, or skip.
+
+## Bulk-copy at scale
+
+The `cell-bulkcopy` cell handles the typical scenario behind this whole
+setup: a Log-Analytics-style export tree on ADLS Gen2 (or shortcut'd into
+OneLake) that needs to be replicated to S3. Pattern:
+
+- Source listing comes from the OneLake DFS API via the Python ADLS SDK
+  (`azure.storage.filedatalake`). `DefaultAzureCredential` picks up the
+  notebook's running identity (user OBO interactively, or the WI from a
+  pipeline run that's wired to a notebook connection of type
+  *Workspace identity*).
+- Files newer than the persisted watermark are streamed verbatim
+  (no gunzip / no parsing) using `boto3.upload_fileobj`, which auto-promotes
+  to multipart uploads above ~8 MB.
+- The watermark is the source `lastModified` timestamp of the newest file
+  in the prior successful run, persisted in a Delta table
+  (`la_to_s3_watermark`) in the default lakehouse.
+- Concurrency is a `ThreadPoolExecutor` on the Spark **driver**. Each
+  thread keeps its own `boto3` client (clients are not thread-safe).
+
+This driver-side pattern saturates one node's NIC at ~64 threads and
+comfortably handles tens of thousands of small files per run. For higher
+volume, distribute the file list over executors:
+
+```python
+paths_rdd = sc.parallelize(todo, numSlices=200)
+creds = sc.broadcast({'ak': _c['AccessKeyId'], 'sk': _c['SecretAccessKey'],
+                      'st': _c['SessionToken']})
+
+def copy_partition(it):
+    import boto3
+    from azure.storage.filedatalake import DataLakeServiceClient
+    from azure.identity import DefaultAzureCredential
+    s3 = boto3.client('s3', region_name='us-west-2',
+        aws_access_key_id=creds.value['ak'],
+        aws_secret_access_key=creds.value['sk'],
+        aws_session_token=creds.value['st'])
+    fsc = DataLakeServiceClient(
+        'https://onelake.dfs.fabric.microsoft.com',
+        credential=DefaultAzureCredential()
+    ).get_file_system_client(SRC_WORKSPACE)
+    for src_path, _, _ in it:
+        key = DST_PREFIX + src_path[len(SRC_PATH)+1:]
+        with fsc.get_file_client(src_path).download_file() as r:
+            s3.upload_fileobj(r, S3_BUCKET, key)
+        yield key
+
+paths_rdd.mapPartitions(copy_partition).count()
+```
+
+A few sharp edges:
+
+- **STS web-identity credentials default to 1 h.** For long copies, request
+  `DurationSeconds=43200` in `cell-federate` — both the role's
+  `MaxSessionDuration` *and* the trust-policy IdP must allow it. Otherwise
+  break the work into < 1 h chunks and re-federate each chunk.
+- **Don't gunzip during copy.** Bytes-on-source = bytes-on-target makes
+  diffing trivial and preserves Athena/Glue-style hive partitioning.
+- **S3 PUT is idempotent overwrite-by-key**, so a partial-failure run can
+  safely retry: the watermark only advances when *all* files in the run
+  succeed.
+- **Use a OneLake shortcut on the source.** Mount the ADLS Gen2 export
+  container as a shortcut in your lakehouse, authenticated as the WI. Then
+  `cell-bulkcopy` works against `Files/<shortcut-name>/...` with the same
+  WI credential it already has — no separate ADLS auth.
 
 ## Teardown
 
