@@ -1,0 +1,9 @@
+*.tmp
+*.log
+*.b64
+*.bak
+state.json
+trust-policy*.json
+permissions-policy*.json
+nb-payload.json
+update-payload.json

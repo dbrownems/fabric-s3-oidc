@@ -1,0 +1,162 @@
+# Fabric → AWS S3 via Entra OIDC federation
+
+Authenticate from a Microsoft Fabric notebook to AWS S3 **without AWS access
+keys and without an Entra service-principal client secret**. Instead, exchange
+the user's (or workspace identity's) Entra-issued JWT for short-lived AWS
+credentials using `sts:AssumeRoleWithWebIdentity`.
+
+```
++--------------------+   1. getToken("storage")   +-----------------+
+|   Fabric notebook  | -------------------------> |   Entra (STS)   |
+|  (your user / WI)  | <------------------------- | sts.windows.net |
++--------------------+   JWT (aud=storage.azure)  +-----------------+
+        |
+        | 2. AssumeRoleWithWebIdentity(JWT, RoleArn)
+        v
++--------------------+   3. Validate JWT via JWKS,
+|     AWS STS        |      check trust policy (:aud, :sub),
++--------------------+      return temporary credentials.
+        |
+        | 4. boto3 S3 client w/ temp creds
+        v
++--------------------+
+|       S3 bucket    |
++--------------------+
+```
+
+## Why this design
+
+Several auth options exist for Fabric → S3 (account keys, IAM Roles Anywhere,
+Entra federated SP, presigned URLs, OneLake S3 shortcuts/mirroring). When you
+can't use access keys and you don't want a long-lived secret on the SP, OIDC
+federation is the cleanest path: AWS already trusts Entra to issue tokens for
+you, the JWT is signed by Entra's published JWKS, and AWS hands you 1-hour
+session credentials.
+
+## What you need
+
+| | Purpose |
+|---|---|
+| An AWS account | Where the OIDC provider, IAM role, and S3 bucket live. |
+| Admin (or equivalent IAM) creds for AWS CLI | To create the OIDC provider and IAM role from `setup.ps1`. |
+| A Fabric capacity in the target tenant | The workspace will be assigned to it. |
+| Az CLI logged in as the user that will run the notebook | The setup script reads your `sub` claim to pin the IAM role's trust policy. |
+| An S3 bucket (you create it out of band) | Demo target. The script attaches a least-privilege policy scoped to this bucket. |
+
+## Quick start
+
+```powershell
+# 1. Log into the target Fabric tenant as YOUR user (the one that will run
+#    the notebook interactively). The script keys the IAM role to YOUR sub.
+az login --tenant <tenant-domain-or-id>
+
+# 2. Configure AWS CLI with admin creds for the target account.
+aws configure
+
+# 3. Create the S3 bucket out of band (one-time, not in the script).
+aws s3api create-bucket `
+    --bucket my-fabric-demo-bucket `
+    --region us-west-2 `
+    --create-bucket-configuration LocationConstraint=us-west-2
+
+# 4. Run setup.
+.\setup.ps1 `
+    -CapacityName  dbrowneeast `
+    -AwsAccountId  311141522264 `
+    -S3BucketName  my-fabric-demo-bucket
+```
+
+After setup, open the notebook in Fabric and run the cells. You should see
+the file land in the S3 bucket.
+
+## What `setup.ps1` does
+
+1. Reads your Entra claims (`sub`, `oid`, `tid`) from a `storage.azure.com`
+   token.
+2. **AWS — OIDC provider** for `https://sts.windows.net/<tenantId>/` with
+   audiences `https://storage.azure.com` *and* `https://storage.azure.com/`
+   (the latter is the canonical resource URI; the actual JWT carries the
+   no-slash form — both are added so either matches).
+3. **AWS — IAM role** with a trust policy bound to `:aud` and `:sub`, and an
+   inline permissions policy granting only `Get/Put/Delete/List` on the
+   single demo bucket.
+4. **Fabric — workspace**, assigned to the named capacity.
+5. **Fabric — workspace identity** (provisioned even though the demo runs as
+   a user, so you can extend to WI auth later).
+6. **Fabric — lakehouse**.
+7. **Fabric — notebook**, with `IDENTITY_TO_ROLE`, `S3_BUCKET`, and the
+   default-lakehouse binding rewritten in the `notebook.ipynb` template.
+
+It is idempotent. Re-running it updates the trust policy and re-uploads the
+notebook with current values.
+
+## Gotchas (the ones that cost time)
+
+### 1. `aud` claim has no trailing slash
+`getToken("storage")` returns a JWT with `aud=https://storage.azure.com`
+(no `/`) even though the canonical resource URI is `https://storage.azure.com/`.
+The OIDC provider is happy to validate either, but the trust policy's `:aud`
+condition must match the JWT exactly. The script uses the no-slash form.
+
+### 2. AWS only honors STANDARD OIDC claims as IAM condition keys
+Available: `aud`, `azp`, `iss`, `sub`. Microsoft-specific claims like
+`oid`, `appid`, `tid` **silently fail** in trust policies — you get
+`AccessDenied` from `AssumeRoleWithWebIdentity` with no useful detail. Pin
+identity on `:sub`. (`sub` is opaque, stable per-(principal, app), and
+unguessable.)
+
+### 3. `notebookutils.credentials.getToken()` returns a USER token
+Even when invoked from a Data Factory pipeline whose notebook activity has
+`authentication.WorkspaceIdentity` and a notebook connection of type WI, the
+notebook runtime still gets a user-context token (`idtyp=user`,
+`oid=<the user's oid>`). The WI angle is therefore a known dead-end through
+the notebook surface today. To federate as the WI, you would have to mint
+the token through another mechanism (e.g., a connection-driven Copy
+activity, or a custom MSAL client-credentials flow on the WI app reg).
+
+### 4. OIDC thumbprint is required at provider creation but isn't the trust pivot
+AWS validates the JWT against the JWKS endpoint live, but
+`create-open-id-connect-provider` still requires you to supply at least one
+thumbprint. The script hardcodes the DigiCert Global Root G2 thumbprint
+that all `sts.windows.net` URLs chain to. If Entra ever rotates that root
+(rare), the value in `setup.ps1` must be updated.
+
+### 5. Workspace role propagation
+When you assign a Fabric workspace role to an SP/WI, expect ~4 minutes
+before pipeline activities can reference the artifact under that identity.
+
+## Identity → role mapping
+
+Multiple users share one notebook by extending `IDENTITY_TO_ROLE`:
+
+```python
+IDENTITY_TO_ROLE = {
+    ('Li8IP97fDKg1N7C-JAisjswICAF1e6IggzvHX0CtH7c', 'user'):
+        'arn:aws:iam::311141522264:role/FabricUser-OIDC',
+    ('<other-user-sub>', 'user'):
+        'arn:aws:iam::311141522264:role/SomeOtherRole',
+}
+```
+
+Each entry needs a matching IAM role in the target AWS account. To find
+your `sub` claim, run cell 1 of the notebook — the unmapped-identity error
+prints it.
+
+## Files
+
+- `setup.ps1` — idempotent provisioning of Fabric + AWS resources.
+- `teardown.ps1` — deletes the Fabric workspace and IAM role.
+- `notebook.ipynb` — three-cell template (identity → federate → upload).
+  The default `IDENTITY_TO_ROLE` is empty; `setup.ps1` rewrites it on
+  upload.
+
+## Teardown
+
+```powershell
+.\teardown.ps1 -AwsAccountId 311141522264
+# add -DeleteOidcProvider if you also want to remove the OIDC provider
+```
+
+## License
+
+MIT (see source).
