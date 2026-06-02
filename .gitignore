@@ -7,3 +7,5 @@ trust-policy*.json
 permissions-policy*.json
 nb-payload.json
 update-payload.json
+pipeline_id.txt
+*.local.json
