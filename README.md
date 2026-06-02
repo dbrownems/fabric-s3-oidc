@@ -173,10 +173,12 @@ setup: a Log-Analytics-style export tree on ADLS Gen2 (or shortcut'd into
 OneLake) that needs to be replicated to S3. Pattern:
 
 - Source listing comes from the OneLake DFS API via the Python ADLS SDK
-  (`azure.storage.filedatalake`). `DefaultAzureCredential` picks up the
-  notebook's running identity (user OBO interactively, or the WI from a
-  pipeline run that's wired to a notebook connection of type
-  *Workspace identity*).
+  (`azure.storage.filedatalake`). `DefaultAzureCredential` does **not** work
+  in Fabric Spark notebooks (no IMDS, no logged-in `az` on the driver). Wrap
+  `notebookutils.credentials.getToken('storage')` in a tiny azure-core
+  `TokenCredential` instead — that picks up the notebook's running identity
+  (user OBO interactively, or the WI from a pipeline run that's wired to a
+  notebook connection of type *Workspace identity*).
 - Files newer than the persisted watermark are streamed verbatim
   (no gunzip / no parsing) using `boto3.upload_fileobj`, which auto-promotes
   to multipart uploads above ~8 MB.
@@ -192,20 +194,28 @@ volume, distribute the file list over executors:
 
 ```python
 paths_rdd = sc.parallelize(todo, numSlices=200)
-creds = sc.broadcast({'ak': _c['AccessKeyId'], 'sk': _c['SecretAccessKey'],
-                      'st': _c['SessionToken']})
+# notebookutils is driver-only; mint storage + STS creds on driver and
+# broadcast both. Tasks use plain SAS-style credentials, no notebookutils.
+storage_tok = credentials.getToken('storage')
+creds = sc.broadcast({
+    'ak': _c['AccessKeyId'], 'sk': _c['SecretAccessKey'], 'st': _c['SessionToken'],
+    'storage_tok': storage_tok,
+})
 
 def copy_partition(it):
     import boto3
-    from azure.storage.filedatalake import DataLakeServiceClient
-    from azure.identity import DefaultAzureCredential
+    from azure.core.credentials         import AccessToken, TokenCredential
+    from azure.storage.filedatalake     import DataLakeServiceClient
+    class StaticToken(TokenCredential):
+        def __init__(self, t): self._t = t
+        def get_token(self, *s, **k): return AccessToken(self._t, 1<<31)
     s3 = boto3.client('s3', region_name='us-west-2',
         aws_access_key_id=creds.value['ak'],
         aws_secret_access_key=creds.value['sk'],
         aws_session_token=creds.value['st'])
     fsc = DataLakeServiceClient(
         'https://onelake.dfs.fabric.microsoft.com',
-        credential=DefaultAzureCredential()
+        credential=StaticToken(creds.value['storage_tok'])
     ).get_file_system_client(SRC_WORKSPACE)
     for src_path, _, _ in it:
         key = DST_PREFIX + src_path[len(SRC_PATH)+1:]
@@ -231,6 +241,13 @@ A few sharp edges:
   container as a shortcut in your lakehouse, authenticated as the WI. Then
   `cell-bulkcopy` works against `Files/<shortcut-name>/...` with the same
   WI credential it already has — no separate ADLS auth.
+- **`SRC_PATH` must use IDs if friendly names are disabled** on the
+  tenant: `<lakehouseId>/Files/...`. Friendly-name form
+  (`<lakehouseName>.Lakehouse/Files/...`) yields `FriendlyNameSupportDisabled`
+  in tenants that have opted out.
+- **Smoke-tested**: 100 × 100 MiB files (~9.77 GiB) Generated 663 MB/s
+  driver-side (32 threads), copied OneLake → S3 at 60 MB/s on a 2-node F2
+  Starter Pool driver. Network-bound on outbound TLS.
 
 ## Teardown
 
