@@ -105,23 +105,25 @@ Available: `aud`, `azp`, `iss`, `sub`. Microsoft-specific claims like
 identity on `:sub`. (`sub` is opaque, stable per-(principal, app), and
 unguessable.)
 
-### 3. `notebookutils.credentials.getToken()` returns a USER token
-Even when invoked from a Data Factory pipeline whose notebook activity has
-`authentication.WorkspaceIdentity` (and even when the WI has been added to
-the SG that allows SPs to call Fabric APIs), the notebook runtime still
-gets a user-context token. **Confirmed by stashing the raw JWT to OneLake
-and decoding it offline** — claims show `idtyp=user`, `oid=<user oid>`,
-`upn=<user upn>`, `appid=943da971-3786-412e-a184-ec3deda79a6f` (the
-Microsoft Azure Storage SDK first-party client, used in an OBO flow on
-behalf of the user). The pipeline-activity `authentication.WorkspaceIdentity`
-property only governs how the activity layer authenticates to the notebook
-artifact API at scheduling time — it does NOT change the Spark session's
-runtime identity. The WI angle is therefore a known dead-end through the
-notebook surface today. To federate as the WI, you would have to mint the
-token through another mechanism (e.g., a connection-driven Copy activity,
-or a custom MSAL client-credentials flow on the WI app reg with a federated
-credential pointing at AWS — which defeats the no-secret goal unless the
-WI's federated credential is configured for AWS directly).
+### 3. Notebook runtime identity follows the pipeline-activity **connection**, not the activity-level `authentication` field
+Setting `authentication.WorkspaceIdentity` directly on a `TridentNotebook`
+activity is **not** sufficient — the activity will succeed but the Spark
+session inside still runs as the triggering user (`idtyp=user`,
+`upn=<your upn>`). To actually run the notebook as the WI you must wire the
+activity through a **notebook connection** configured for WI auth (created
+via the Fabric UI: Notebook activity → Settings → Connection → Workspace
+identity). Once that is in place, `getToken("storage")` returns a true
+app-context token (`idtyp=app`, `sub == oid == servicePrincipalId`, no
+`upn`). Your IAM trust policy must include both subs (user + WI) if both
+identity paths can run the notebook — `setup.ps1` does this automatically.
+
+#### Prereqs for the WI Spark path to actually start a session
+- WI must be in a security group listed on the
+  *"Service principals can call Fabric public APIs"* tenant setting.
+- WI needs a workspace role (Admin/Member/Contributor).
+- Tenant-setting propagation can take ~15 min.
+- First WI-driven Spark session may queue ~5 min while the WI is bootstrapped
+  on the capacity; subsequent runs are fast.
 
 ### 4. OIDC thumbprint is required at provider creation but isn't the trust pivot
 AWS validates the JWT against the JWKS endpoint live, but

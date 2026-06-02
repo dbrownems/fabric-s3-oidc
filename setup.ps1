@@ -190,7 +190,7 @@ function Ensure-WorkspaceIdentity {
 
 function Update-NotebookDefinition {
     param([string]$WsId, [string]$NotebookId, [string]$LakehouseId, [string]$LakehouseName,
-          [string]$UserSub, [string]$RoleArn, [string]$Bucket, [string]$Region)
+          [array]$Identities, [string]$RoleArn, [string]$Bucket, [string]$Region)
     $tpl = Get-Content -Raw (Join-Path $PSScriptRoot 'notebook.ipynb') | ConvertFrom-Json -Depth 20
 
     # inject lakehouse binding
@@ -205,8 +205,11 @@ function Update-NotebookDefinition {
     # inject IDENTITY_TO_ROLE map, bucket, region into the identity cell source
     $cell = $tpl.cells | Where-Object id -eq 'cell-identity'
     $src  = ($cell.source -join '')
+    $entries = ($Identities | ForEach-Object {
+        "    ('$($_.sub)', '$($_.idtyp)'): '$RoleArn',"
+    }) -join "`n"
     $src  = $src -replace "IDENTITY_TO_ROLE = \{[^\}]*\}",
-            "IDENTITY_TO_ROLE = {`n    ('$UserSub', 'user'): '$RoleArn',`n}"
+            "IDENTITY_TO_ROLE = {`n$entries`n}"
     $src  = $src -replace "AWS_REGION = '[^']*'",  "AWS_REGION = '$Region'"
     $src  = $src -replace "S3_BUCKET  = '[^']*'",  "S3_BUCKET  = '$Bucket'"
     # split back into per-line list
@@ -242,7 +245,30 @@ $audiences = @('https://storage.azure.com', 'https://storage.azure.com/')
 $oidcArn   = Ensure-OidcProvider -IssuerHost $issHost -IssuerPath $issPath -Audiences $audiences
 Write-Host "  $oidcArn"
 
+Write-Host "==> Resolving capacity"
+$cap = (Invoke-Fabric -Method GET -Path '/v1/capacities').value | Where-Object displayName -eq $CapacityName
+if (-not $cap) { throw "Capacity not found: $CapacityName" }
+Write-Host "  $($cap.id)"
+
+Write-Host "==> Ensuring Fabric workspace"
+$wsId = Ensure-FabricWorkspace -Name $WorkspaceName -CapId $cap.id
+Write-Host "  $wsId"
+
+Write-Host "==> Ensuring workspace identity"
+$wi = Ensure-WorkspaceIdentity -WsId $wsId
+Write-Host "  appId=$($wi.applicationId)  servicePrincipalId=$($wi.servicePrincipalId)"
+
+# Both identities that may run the notebook:
+#   - the interactive user (idtyp=user, sub=opaque per-(user,app))
+#   - the workspace identity when triggered via a pipeline w/ WI notebook
+#     connection (idtyp=app, sub == servicePrincipalId / oid)
+$identities = @(
+    @{ sub = $claims.sub;                 idtyp = 'user' },
+    @{ sub = $wi.servicePrincipalId;      idtyp = 'app'  }
+)
+
 Write-Host "==> Ensuring AWS IAM role"
+$subValues = $identities | ForEach-Object { $_.sub }
 $trust = @{
     Version   = '2012-10-17'
     Statement = @(@{
@@ -252,7 +278,7 @@ $trust = @{
         Condition = @{
             StringEquals = @{
                 "${issHost}${issPath}:aud" = 'https://storage.azure.com'
-                "${issHost}${issPath}:sub" = $claims.sub
+                "${issHost}${issPath}:sub" = @($subValues)
             }
         }
     })
@@ -275,19 +301,6 @@ $perm = @{
 $roleArn = Ensure-IamRole -Name $RoleName -TrustPolicy $trust -PermissionsPolicy $perm
 Write-Host "  $roleArn"
 
-Write-Host "==> Resolving capacity"
-$cap = (Invoke-Fabric -Method GET -Path '/v1/capacities').value | Where-Object displayName -eq $CapacityName
-if (-not $cap) { throw "Capacity not found: $CapacityName" }
-Write-Host "  $($cap.id)"
-
-Write-Host "==> Ensuring Fabric workspace"
-$wsId = Ensure-FabricWorkspace -Name $WorkspaceName -CapId $cap.id
-Write-Host "  $wsId"
-
-Write-Host "==> Ensuring workspace identity"
-$wi = Ensure-WorkspaceIdentity -WsId $wsId
-Write-Host "  appId=$($wi.applicationId)  servicePrincipalId=$($wi.servicePrincipalId)"
-
 Write-Host "==> Ensuring lakehouse"
 $lhId = Ensure-FabricItem -WsId $wsId -ItemType Lakehouse -Name $LakehouseName
 
@@ -296,7 +309,7 @@ $nbId = Ensure-FabricItem -WsId $wsId -ItemType Notebook -Name $NotebookName
 
 Write-Host "==> Uploading notebook definition (IDENTITY_TO_ROLE, lakehouse binding)"
 Update-NotebookDefinition -WsId $wsId -NotebookId $nbId -LakehouseId $lhId `
-    -LakehouseName $LakehouseName -UserSub $claims.sub -RoleArn $roleArn `
+    -LakehouseName $LakehouseName -Identities $identities -RoleArn $roleArn `
     -Bucket $S3BucketName -Region $AwsRegion
 
 Write-Host ""
