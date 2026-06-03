@@ -7,22 +7,42 @@ credentials using `sts:AssumeRoleWithWebIdentity`.
 
 ```
 +--------------------+   1. getToken("storage")   +-----------------+
-|   Fabric notebook  | -------------------------> |   Entra (STS)   |
-|  (your user / WI)  | <------------------------- | sts.windows.net |
-+--------------------+   JWT (aud=storage.azure)  +-----------------+
+|                    | -------------------------> |   Entra (STS)   |
+|                    | <------------------------- | sts.windows.net |
+|   Fabric notebook  |  JWT (aud=storage.azure)   +-----------------+
+|  (your user / WI)  |
+|                    |   2. AssumeRoleWithWebIdentity        +---------+
+|                    |        (JWT, RoleArn, DurationSeconds) | AWS STS |
+|                    | -------------------------------------> |         |
+|                    | <------------------------------------- |         |
+|                    |    AccessKey / Secret / SessionToken   +---------+
++--------------------+         (15 min – up to 12 h)
         |
-        | 2. AssumeRoleWithWebIdentity(JWT, RoleArn)
-        v
-+--------------------+   3. Validate JWT via JWKS,
-|     AWS STS        |      check trust policy (:aud, :sub),
-+--------------------+      return temporary credentials.
-        |
-        | 4. boto3 S3 client w/ temp creds
+        | 3. boto3 S3 client w/ temp creds
         v
 +--------------------+
 |       S3 bucket    |
 +--------------------+
 ```
+
+### Credential lifetimes
+
+- **Entra JWT** is fixed at ~60 minutes; this is non-negotiable for
+  `aud=https://storage.azure.com` tokens.
+- **AWS STS credentials** issued by `AssumeRoleWithWebIdentity` are
+  **independent of the Entra JWT lifetime once the exchange happens**. They
+  live for the `DurationSeconds` you pass on the call (default 3600 s, range
+  900 s – 43200 s = 15 min – 12 h), capped by the IAM role's
+  `MaxSessionDuration` setting. So AWS creds *can* outlive the Entra token
+  that produced them.
+- AWS does **not** refresh the temp creds against the source JWT — the
+  exchange is one-shot. To get a new set of AWS creds, the notebook must
+  call `getToken("storage")` again to mint a fresh JWT and re-call
+  `AssumeRoleWithWebIdentity`.
+- For runs under 12 h, ask for the longest duration you need on the first
+  exchange and you're done. For >12 h batch jobs, periodically re-federate
+  inside the notebook (the Entra token cache inside Fabric handles refresh
+  silently when you call `getToken` again).
 
 ## Why this design
 
