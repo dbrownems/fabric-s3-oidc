@@ -61,8 +61,8 @@ aws s3api create-bucket `
 
 # 4. Run setup.
 .\setup.ps1 `
-    -CapacityName  dbrowneeast `
-    -AwsAccountId  311141522264 `
+    -CapacityName  <your-fabric-capacity> `
+    -AwsAccountId  <your-aws-account-id> `
     -S3BucketName  my-fabric-demo-bucket
 ```
 
@@ -293,10 +293,10 @@ Multiple users share one notebook by extending `IDENTITY_TO_ROLE`:
 
 ```python
 IDENTITY_TO_ROLE = {
-    ('Li8IP97fDKg1N7C-JAisjswICAF1e6IggzvHX0CtH7c', 'user'):
-        'arn:aws:iam::311141522264:role/FabricUser-OIDC',
+    ('<your-user-sub>', 'user'):
+        'arn:aws:iam::<your-aws-account-id>:role/FabricUser-OIDC',
     ('<other-user-sub>', 'user'):
-        'arn:aws:iam::311141522264:role/SomeOtherRole',
+        'arn:aws:iam::<your-aws-account-id>:role/SomeOtherRole',
 }
 ```
 
@@ -403,7 +403,7 @@ A few sharp edges:
 ## Teardown
 
 ```powershell
-.\teardown.ps1 -AwsAccountId 311141522264
+.\teardown.ps1 -AwsAccountId <your-aws-account-id>
 # add -DeleteOidcProvider if you also want to remove the OIDC provider
 ```
 
