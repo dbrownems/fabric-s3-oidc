@@ -11,7 +11,7 @@ credentials using `sts:AssumeRoleWithWebIdentity`.
 |                    | <------------------------- | sts.windows.net |
 |   Fabric notebook  |  JWT (aud=storage.azure)   +-----------------+
 |  (your user / WI)  |
-|                    |   2. AssumeRoleWithWebIdentity        +---------+
+|                    |   2. AssumeRoleWithWebIdentity         +---------+
 |                    |        (JWT, RoleArn, DurationSeconds) | AWS STS |
 |                    | -------------------------------------> |         |
 |                    | <------------------------------------- |         |
