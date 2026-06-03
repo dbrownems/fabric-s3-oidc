@@ -69,6 +69,181 @@ aws s3api create-bucket `
 After setup, open the notebook in Fabric and run the cells. You should see
 the file land in the S3 bucket.
 
+## Manual setup: how to configure this by hand
+
+If you'd rather understand each piece (or you can't run the PowerShell
+script — e.g. you only have the AWS console, not CLI admin), here is the
+full picture. `setup.ps1` automates exactly this.
+
+### Mental model
+
+When the notebook runs, it asks Entra for a JWT (a signed token). It then
+hands that JWT to AWS STS and says *"trade this for AWS credentials"*. AWS
+needs to know two things:
+
+1. **Whose tokens should I trust?** — answered by an "OIDC identity provider"
+   resource in IAM that points at Entra's token issuer URL.
+2. **What can the holder of the token do?** — answered by an IAM role whose
+   *trust policy* says "this OIDC provider may assume me, but only if the
+   token has these claims" and whose *permissions policy* says what the role
+   can do once assumed (e.g. read/write a specific S3 bucket).
+
+### Step 1 — Find your Entra tenant ID and your `sub` claim
+
+The trust policy will reference your tenant ID and your specific user (the
+`sub` claim, an opaque identifier).
+
+```powershell
+# Tenant ID
+az login --tenant <your-tenant-domain-or-id>
+$tenantId = az account show --query tenantId -o tsv
+"tenant: $tenantId"
+
+# Your user's 'sub' claim (different from your UPN/email — it's an opaque
+# per-(user, app) identifier that Entra issues in the JWT). The audience
+# 'storage' = https://storage.azure.com is what the Fabric notebook uses.
+$jwt = az account get-access-token --resource https://storage.azure.com --query accessToken -o tsv
+$payload = $jwt.Split('.')[1].PadRight(($jwt.Split('.')[1].Length + 3) -band -bnot 3, '=').Replace('-','+').Replace('_','/')
+$claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+"sub:    $($claims.sub)"
+"idtyp:  $($claims.idtyp)"   # 'user'
+"upn:    $($claims.upn)"
+```
+
+Note `sub`, `idtyp` (will be `user`), and the tenant ID.
+
+### Step 2 — Create the AWS OIDC identity provider
+
+This tells AWS "tokens issued by Entra in this tenant are signed by this
+issuer". Console path:
+
+1. AWS Console → **IAM** → **Identity providers** → **Add provider**.
+2. **Provider type:** OpenID Connect.
+3. **Provider URL:** `https://sts.windows.net/<tenantId>/` (trailing slash
+   matters — this is the Entra v1 issuer URL that appears in the JWT's
+   `iss` claim).
+4. **Audience:** `https://storage.azure.com` (no trailing slash — that's
+   what Entra puts in the JWT's `aud` claim for the `storage` resource).
+5. Click **Add another audience** and add `https://storage.azure.com/`
+   (with trailing slash) for forward-compat — only one will match any given
+   JWT but having both is harmless.
+6. Click **Get thumbprint** and accept (AWS auto-fetches DigiCert Global
+   Root G2's thumbprint from the JWKS endpoint).
+7. **Add provider.** Note the resulting ARN, which looks like:
+   `arn:aws:iam::<acct>:oidc-provider/sts.windows.net/<tenantId>/`.
+
+### Step 3 — Create the IAM role with a trust policy
+
+The trust policy says *"the OIDC provider above may call AssumeRoleWithWebIdentity
+against me, but only if the JWT carries my expected `aud` and `sub`"*. This
+is the security pivot — without the `sub` condition, **any** Entra user in
+the tenant could assume the role.
+
+1. AWS Console → **IAM** → **Roles** → **Create role**.
+2. **Trusted entity type:** Web identity.
+3. **Identity provider:** pick the `sts.windows.net/<tenantId>/` you just
+   created.
+4. **Audience:** `https://storage.azure.com`.
+5. AWS will draft a trust policy. Click **Next** through permissions for
+   now (we'll customize after creation).
+6. **Role name:** e.g. `FabricUser-OIDC`. Create.
+7. Open the new role → **Trust relationships** → **Edit trust policy** and
+   replace it with:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {
+         "Federated": "arn:aws:iam::<acct>:oidc-provider/sts.windows.net/<tenantId>/"
+       },
+       "Action": "sts:AssumeRoleWithWebIdentity",
+       "Condition": {
+         "StringEquals": {
+           "sts.windows.net/<tenantId>/:aud": "https://storage.azure.com",
+           "sts.windows.net/<tenantId>/:sub": "<your-sub-from-step-1>"
+         }
+       }
+     }]
+   }
+   ```
+
+   Substitute `<acct>`, `<tenantId>`, and `<your-sub>`. The condition keys
+   are scoped by the OIDC provider URL so two providers in the same account
+   don't collide.
+
+   > Why pin on `:sub` instead of `:upn` or your email? AWS only honors
+   > **standard** OIDC claims (`aud`, `azp`, `iss`, `sub`) as condition
+   > keys. Microsoft-specific claims (`oid`, `appid`, `tid`, `upn`) are
+   > present in the JWT but **silently fail** if you reference them — you
+   > get `AccessDenied` from STS with no useful detail.
+
+### Step 4 — Attach a permissions policy
+
+What can the role *do* once assumed? Console: open the role → **Permissions**
+→ **Add permissions** → **Create inline policy**. JSON:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::<bucket>"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::<bucket>/*"
+    }
+  ]
+}
+```
+
+Name it e.g. `FabricUser-OIDC-S3`. Save.
+
+### Step 5 — (Optional) Allow longer sessions
+
+By default `AssumeRoleWithWebIdentity` returns 1-hour credentials. To allow
+up to 12 h: open the role → **Edit** → **Maximum session duration** → set
+to e.g. `12 hours`. The notebook also has to ask for it via
+`DurationSeconds` in `cell-federate`.
+
+### Step 6 — Wire the role ARN into the notebook
+
+In `notebook.ipynb`, `cell-identity`:
+
+```python
+IDENTITY_TO_ROLE = {
+    ('<your-sub>', 'user'): 'arn:aws:iam::<acct>:role/FabricUser-OIDC',
+}
+AWS_REGION = 'us-west-2'
+S3_BUCKET  = '<bucket>'
+```
+
+Run the cells. `cell-federate` will call `sts:AssumeRoleWithWebIdentity`
+with the JWT and get back temporary AWS credentials; `cell-upload` will use
+them to PUT a file. If the trust policy is wrong you'll see
+`AccessDenied: Not authorized to perform sts:AssumeRoleWithWebIdentity` —
+double-check `<acct>`, the provider URL trailing slash, the `aud`, and the
+`sub`.
+
+### Step 7 — (Optional) Adding more users
+
+Each user has a different `sub` claim. Either:
+
+- **One role for many users** — add each user's sub to a single trust-policy
+  `:sub` condition (use `StringEquals` with an array of values), and add
+  one entry per user to `IDENTITY_TO_ROLE` pointing at the same role ARN.
+- **Per-user roles** — create a separate IAM role per user with its own
+  trust policy and its own (possibly different) permissions, and map each
+  `sub` to its own role ARN.
+
+`setup.ps1` uses the single-role variant by default and adds both your
+interactive user's sub *and* the workspace identity's sub on creation.
+
 ## What `setup.ps1` does
 
 1. Reads your Entra claims (`sub`, `oid`, `tid`) from a `storage.azure.com`
@@ -105,36 +280,12 @@ Available: `aud`, `azp`, `iss`, `sub`. Microsoft-specific claims like
 identity on `:sub`. (`sub` is opaque, stable per-(principal, app), and
 unguessable.)
 
-### 3. Notebook runtime identity follows the pipeline-activity **connection**, not the activity-level `authentication` field
-Setting `authentication.WorkspaceIdentity` directly on a `TridentNotebook`
-activity is **not** sufficient — the activity will succeed but the Spark
-session inside still runs as the triggering user (`idtyp=user`,
-`upn=<your upn>`). To actually run the notebook as the WI you must wire the
-activity through a **notebook connection** configured for WI auth (created
-via the Fabric UI: Notebook activity → Settings → Connection → Workspace
-identity). Once that is in place, `getToken("storage")` returns a true
-app-context token (`idtyp=app`, `sub == oid == servicePrincipalId`, no
-`upn`). Your IAM trust policy must include both subs (user + WI) if both
-identity paths can run the notebook — `setup.ps1` does this automatically.
-
-#### Prereqs for the WI Spark path to actually start a session
-- WI must be in a security group listed on the
-  *"Service principals can call Fabric public APIs"* tenant setting.
-- WI needs a workspace role (Admin/Member/Contributor).
-- Tenant-setting propagation can take ~15 min.
-- First WI-driven Spark session may queue ~5 min while the WI is bootstrapped
-  on the capacity; subsequent runs are fast.
-
-### 4. OIDC thumbprint is required at provider creation but isn't the trust pivot
+### 3. OIDC thumbprint is required at provider creation but isn't the trust pivot
 AWS validates the JWT against the JWKS endpoint live, but
 `create-open-id-connect-provider` still requires you to supply at least one
 thumbprint. The script hardcodes the DigiCert Global Root G2 thumbprint
 that all `sts.windows.net` URLs chain to. If Entra ever rotates that root
 (rare), the value in `setup.ps1` must be updated.
-
-### 5. Workspace role propagation
-When you assign a Fabric workspace role to an SP/WI, expect ~4 minutes
-before pipeline activities can reference the artifact under that identity.
 
 ## Identity → role mapping
 
